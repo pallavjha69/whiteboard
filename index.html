@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Whiteboard</title>
+<style>
+  :root { --paper:#f5f2ea; --bar:#efebe0; --ink:#222; --line:#d8d2c4; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--paper); color: var(--ink);
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    padding: 8px 14px; background: var(--bar); border-bottom: 1px solid var(--line);
+  }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .group + .group { padding-left: 16px; border-left: 1px solid var(--line); }
+  button {
+    font: inherit; font-size: 14px; padding: 6px 11px; color: var(--ink);
+    background: #fbf9f4; border: 1px solid #b9b2a0; border-radius: 4px; cursor: pointer;
+  }
+  button:hover { background: #fff; }
+  button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:disabled { opacity: .4; cursor: default; }
+  .swatch {
+    width: 22px; height: 22px; padding: 0; border-radius: 50%;
+    border: 2px solid #fff; box-shadow: 0 0 0 1px #aaa;
+  }
+  .swatch.on { box-shadow: 0 0 0 2px var(--ink); }
+  input[type=color] {
+    width: 30px; height: 26px; padding: 0; background: none;
+    border: 1px solid #b9b2a0; border-radius: 4px; cursor: pointer;
+  }
+  input[type=range] { width: 100px; }
+  #counter { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 14px; }
+  #view { background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.2); touch-action: none; cursor: none; }
+  #ring {
+    position: fixed; pointer-events: none; display: none;
+    border: 1px solid #000; border-radius: 50%;
+    box-shadow: 0 0 0 1px #fff; transform: translate(-50%, -50%);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="group" id="tools">
+    <button data-tool="pen">Pen</button>
+    <button data-tool="brush">Brush</button>
+    <button data-tool="highlighter">Highlighter</button>
+    <button data-tool="eraser">Eraser</button>
+  </div>
+
+  <div class="group" id="colorGroup">
+    <span id="swatches" class="group"></span>
+    <input type="color" id="custom" title="Pick any colour">
+  </div>
+
+  <div class="group">
+    <label for="size" style="font-size:14px">Size</label>
+    <input type="range" id="size">
+  </div>
+
+  <div class="group">
+    <button id="undo">Undo</button>
+  </div>
+
+  <div class="group">
+    <button id="prev">&larr;</button>
+    <span id="counter"></span>
+    <button id="next">&rarr;</button>
+    <button id="add">+ Slide</button>
+    <button id="del">Delete slide</button>
+  </div>
+
+  <div class="group">
+    <button id="pdf">Save as PDF</button>
+  </div>
+</header>
+
+<div id="stage"><canvas id="view"></canvas></div>
+<div id="ring"></div>
+
+<script>
+(() => {
+  // Every slide is drawn at this fixed size, then scaled to fit the screen.
+  const W = 1600, H = 900;
+
+  const view = document.getElementById('view');
+  const vctx = view.getContext('2d');
+  view.width = W; view.height = H;
+  const stage = document.getElementById('stage');
+  const ring = document.getElementById('ring');
+
+  // each tool remembers its own colour and size
+  const tools = {
+    pen:         { color: '#1a1a1a', size: 3,  min: 1,  max: 14 },
+    brush:       { color: '#1d4ed8', size: 12, min: 4,  max: 45 },
+    highlighter: { color: '#ffe14d', size: 28, min: 12, max: 70 },
+    eraser:      { size: 30, min: 8, max: 120 }
+  };
+  const palettes = {
+    pen:         ['#1a1a1a', '#1d4ed8', '#b91c1c', '#15803d', '#7c3aed'],
+    brush:       ['#1a1a1a', '#1d4ed8', '#b91c1c', '#15803d', '#ea580c'],
+    highlighter: ['#ffe14d', '#7cfc8a', '#ff9ecb', '#6fd3ff', '#ffb347']
+  };
+
+  let tool = 'pen';
+  let slides = [];
+  let cur = 0;
+
+  // ---------- slides ----------
+  function makeSlide() {
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    return { canvas, ctx: canvas.getContext('2d'), undo: [] };
+  }
+
+  function render() {
+    vctx.fillStyle = '#fff';
+    vctx.fillRect(0, 0, W, H);
+    vctx.drawImage(slides[cur].canvas, 0, 0);
+  }
+
+  function goTo(i) {
+    cur = i;
+    render();
+    updateUI();
+  }
+
+  // ---------- drawing ----------
+  const snap = document.createElement('canvas');   // copy of the slide before the current stroke
+  snap.width = W; snap.height = H;
+  const snapCtx = snap.getContext('2d');
+
+  let drawing = false;
+  let pts = [];
+
+  function pos(e) {
+    const r = view.getBoundingClientRect();
+    return {
+      x: (e.clientX - r.left) * W / r.width,
+      y: (e.clientY - r.top) * H / r.height,
+      t: performance.now(),
+      w: 0
+    };
+  }
+
+  function pushUndo(s) {
+    s.undo.push(s.ctx.getImageData(0, 0, W, H));
+    if (s.undo.length > 12) s.undo.shift();   // keep memory under control
+  }
+
+  // curve through the midpoints of the points so lines don't look jagged
+  function smoothPath(c, p) {
+    c.beginPath();
+    c.moveTo(p[0].x, p[0].y);
+    if (p.length === 1) {
+      c.lineTo(p[0].x + 0.01, p[0].y);
+    } else {
+      for (let i = 1; i < p.length - 1; i++) {
+        const mx = (p[i].x + p[i + 1].x) / 2;
+        const my = (p[i].y + p[i + 1].y) / 2;
+        c.quadraticCurveTo(p[i].x, p[i].y, mx, my);
+      }
+      const last = p[p.length - 1];
+      c.lineTo(last.x, last.y);
+    }
+    c.stroke();
+  }
+
+  // The whole stroke is redrawn on top of the saved copy every time.
+  // This stops the highlighter from getting darker where it overlaps itself.
+  function paintStroke() {
+    const c = slides[cur].ctx;
+    const t = tools[tool];
+    c.save();
+    c.clearRect(0, 0, W, H);
+    c.drawImage(snap, 0, 0);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+
+    if (tool === 'eraser') {
+      c.globalCompositeOperation = 'destination-out';
+      c.strokeStyle = '#000';
+      c.lineWidth = t.size;
+      smoothPath(c, pts);
+    } else if (tool === 'highlighter') {
+      c.globalAlpha = 0.35;
+      c.strokeStyle = t.color;
+      c.lineWidth = t.size;
+      c.lineCap = 'square';
+      smoothPath(c, pts);
+    } else if (tool === 'pen') {
+      c.strokeStyle = t.color;
+      c.lineWidth = t.size;
+      smoothPath(c, pts);
+    } else {
+      // brush: gets thinner when you move fast, like a real one
+      c.strokeStyle = t.color;
+      if (pts.length === 1) {
+        c.fillStyle = t.color;
+        c.beginPath();
+        c.arc(pts[0].x, pts[0].y, t.size / 2, 0, Math.PI * 2);
+        c.fill();
+      }
+      for (let i = 1; i < pts.length; i++) {
+        c.lineWidth = pts[i].w;
+        c.beginPath();
+        c.moveTo(pts[i - 1].x, pts[i - 1].y);
+        c.lineTo(pts[i].x, pts[i].y);
+        c.stroke();
+      }
+    }
+    c.restore();
+    render();
+  }
+
+  view.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    view.setPointerCapture(e.pointerId);
+    const s = slides[cur];
+    pushUndo(s);
+    snapCtx.clearRect(0, 0, W, H);
+    snapCtx.drawImage(s.canvas, 0, 0);
+    drawing = true;
+    const p = pos(e);
+    p.w = tools.brush.size;
+    pts = [p];
+    paintStroke();
+  });
+
+  view.addEventListener('pointermove', e => {
+    moveRing(e);
+    if (!drawing) return;
+    const p = pos(e);
+    const prev = pts[pts.length - 1];
+    const dx = p.x - prev.x, dy = p.y - prev.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1.5) return;
+
+    if (tool === 'brush') {
+      const speed = dist / Math.max(1, p.t - prev.t);          // px per ms
+      const target = tools.brush.size * (1.25 - Math.min(speed, 2.5) * 0.3);
+      p.w = prev.w * 0.75 + target * 0.25;                      // smooth the change
+    }
+    pts.push(p);
+    paintStroke();
+  });
+
+  function endStroke() { drawing = false; }
+  view.addEventListener('pointerup', endStroke);
+  view.addEventListener('pointercancel', endStroke);
+  view.addEventListener('pointerleave', () => { ring.style.display = 'none'; });
+
+  // little circle that shows the size of the tool
+  function moveRing(e) {
+    const d = tools[tool].size * (view.clientWidth / W);
+    ring.style.display = 'block';
+    ring.style.width = ring.style.height = Math.max(d, 4) + 'px';
+    ring.style.left = e.clientX + 'px';
+    ring.style.top = e.clientY + 'px';
+  }
+
+  // ---------- toolbar ----------
+  const toolBtns = document.querySelectorAll('[data-tool]');
+  const swatchBox = document.getElementById('swatches');
+  const custom = document.getElementById('custom');
+  const colorGroup = document.getElementById('colorGroup');
+  const size = document.getElementById('size');
+
+  function setColor(c) {
+    tools[tool].color = c;
+    updateUI();
+  }
+
+  function updateUI() {
+    toolBtns.forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
+
+    const t = tools[tool];
+    colorGroup.style.display = tool === 'eraser' ? 'none' : 'flex';
+    swatchBox.innerHTML = '';
+    if (tool !== 'eraser') {
+      palettes[tool].forEach(c => {
+        const b = document.createElement('button');
+        b.className = 'swatch' + (c.toLowerCase() === t.color.toLowerCase() ? ' on' : '');
+        b.style.background = c;
+        b.title = c;
+        b.onclick = () => setColor(c);
+        swatchBox.appendChild(b);
+      });
+      custom.value = t.color;
+    }
+
+    size.min = t.min; size.max = t.max; size.value = t.size;
+
+    document.getElementById('counter').textContent = (cur + 1) + ' / ' + slides.length;
+    document.getElementById('prev').disabled = cur === 0;
+    document.getElementById('next').disabled = cur === slides.length - 1;
+  }
+
+  toolBtns.forEach(b => b.onclick = () => { tool = b.dataset.tool; updateUI(); });
+  custom.oninput = () => setColor(custom.value);
+  size.oninput = () => { tools[tool].size = +size.value; };
+
+  document.getElementById('undo').onclick = undo;
+  function undo() {
+    const s = slides[cur];
+    const img = s.undo.pop();
+    if (!img) return;
+    s.ctx.putImageData(img, 0, 0);
+    render();
+  }
+
+  document.getElementById('prev').onclick = () => { if (cur > 0) goTo(cur - 1); };
+  document.getElementById('next').onclick = () => { if (cur < slides.length - 1) goTo(cur + 1); };
+
+  document.getElementById('add').onclick = () => {
+    slides.splice(cur + 1, 0, makeSlide());
+    goTo(cur + 1);
+  };
+
+  document.getElementById('del').onclick = () => {
+    if (slides.length === 1) {
+      if (confirm('This is the only slide. Clear it instead?')) {
+        slides[0] = makeSlide();
+        goTo(0);
+      }
+      return;
+    }
+    if (!confirm('Delete slide ' + (cur + 1) + '?')) return;
+    slides.splice(cur, 1);
+    goTo(Math.min(cur, slides.length - 1));
+  };
+
+  document.addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
+    if (e.key === 'ArrowLeft' && cur > 0) goTo(cur - 1);
+    if (e.key === 'ArrowRight' && cur < slides.length - 1) goTo(cur + 1);
+    const map = { p: 'pen', b: 'brush', h: 'highlighter', e: 'eraser' };
+    if (map[e.key]) { tool = map[e.key]; updateUI(); }
+  });
+
+  // ---------- PDF (hand-written, no library) ----------
+  // Each slide becomes a JPEG, and each JPEG becomes one landscape page.
+  function buildPDF(jpegs, w, h) {
+    const PW = 960, PH = 540;                       // page size in points (16:9)
+    const enc = new TextEncoder();
+    const chunks = [];
+    const offsets = [];
+    let len = 0;
+    const push = d => {
+      const b = typeof d === 'string' ? enc.encode(d) : d;
+      chunks.push(b);
+      len += b.length;
+    };
+
+    const n = jpegs.length;
+    push('%PDF-1.4\n');
+
+    offsets[1] = len;
+    push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    const kids = jpegs.map((_, i) => (3 + 3 * i) + ' 0 R').join(' ');
+    offsets[2] = len;
+    push('2 0 obj\n<< /Type /Pages /Kids [' + kids + '] /Count ' + n + ' >>\nendobj\n');
+
+    jpegs.forEach((jpg, i) => {
+      const page = 3 + 3 * i, content = page + 1, img = page + 2;
+
+      offsets[page] = len;
+      push(page + ' 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + PW + ' ' + PH + '] ' +
+           '/Resources << /XObject << /Im' + i + ' ' + img + ' 0 R >> >> /Contents ' + content + ' 0 R >>\nendobj\n');
+
+      const draw = 'q ' + PW + ' 0 0 ' + PH + ' 0 0 cm /Im' + i + ' Do Q';
+      offsets[content] = len;
+      push(content + ' 0 obj\n<< /Length ' + draw.length + ' >>\nstream\n' + draw + '\nendstream\nendobj\n');
+
+      offsets[img] = len;
+      push(img + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + w + ' /Height ' + h +
+           ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpg.length + ' >>\nstream\n');
+      push(jpg);
+      push('\nendstream\nendobj\n');
+    });
+
+    const total = 3 * n + 3;                         // objects 0..(3n+2)
+    const xrefPos = len;
+    let xref = 'xref\n0 ' + total + '\n0000000000 65535 f \n';
+    for (let i = 1; i < total; i++) {
+      xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+    }
+    push(xref);
+    push('trailer\n<< /Size ' + total + ' /Root 1 0 R >>\nstartxref\n' + xrefPos + '\n%%EOF');
+
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+
+  document.getElementById('pdf').onclick = () => {
+    const tmp = document.createElement('canvas');
+    tmp.width = W; tmp.height = H;
+    const t = tmp.getContext('2d');
+    const jpegs = [];
+
+    for (const s of slides) {
+      t.fillStyle = '#fff';                          // JPEG has no transparency
+      t.fillRect(0, 0, W, H);
+      t.drawImage(s.canvas, 0, 0);
+      const b64 = tmp.toDataURL('image/jpeg', 0.92).split(',')[1];
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      jpegs.push(bytes);
+    }
+
+    const blob = buildPDF(jpegs, W, H);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'whiteboard.pdf';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+
+  // ---------- fit the canvas to the window ----------
+  function fit() {
+    const availW = stage.clientWidth - 28;
+    const availH = stage.clientHeight - 28;
+    const w = Math.max(200, Math.min(availW, availH * W / H));
+    view.style.width = w + 'px';
+    view.style.height = (w * H / W) + 'px';
+  }
+  window.addEventListener('resize', fit);
+
+  // ---------- start ----------
+  slides.push(makeSlide());
+  fit();
+  render();
+  updateUI();
+})();
+</script>
+</body>
+</html>
