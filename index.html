@@ -36,7 +36,14 @@
     border: 1px solid #b9b2a0; border-radius: 4px; cursor: pointer;
   }
   input[type=range] { width: 100px; }
+  select, input[type=number] {
+    font: inherit; font-size: 14px; padding: 5px 6px; color: var(--ink);
+    background: #fbf9f4; border: 1px solid #b9b2a0; border-radius: 4px;
+  }
+  input[type=number] { width: 68px; }
   #counter { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+  #dims { font-size: 12px; color: #6b6657; text-align: center; }
+  #status { font-size: 13px; font-style: italic; color: #6b6657; }
   #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 14px; }
   #view { background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.2); touch-action: none; cursor: none; }
   #ring {
@@ -56,6 +63,11 @@
     <button data-tool="eraser">Eraser</button>
   </div>
 
+  <div class="group" id="brushGroup" style="display:none">
+    <label for="brushStyle" style="font-size:14px">Style</label>
+    <select id="brushStyle"></select>
+  </div>
+
   <div class="group" id="colorGroup">
     <span id="swatches" class="group"></span>
     <input type="color" id="custom" title="Pick any colour">
@@ -72,14 +84,27 @@
 
   <div class="group">
     <button id="prev">&larr;</button>
-    <span id="counter"></span>
+    <div>
+      <div id="counter"></div>
+      <div id="dims"></div>
+    </div>
     <button id="next">&rarr;</button>
-    <button id="add">+ Slide</button>
     <button id="del">Delete slide</button>
   </div>
 
   <div class="group">
+    <select id="preset" title="Size of the next slide"></select>
+    <input type="number" id="cw" min="50" max="4000" title="Width in px">
+    <span>&times;</span>
+    <input type="number" id="ch" min="50" max="4000" title="Height in px">
+    <button id="add">+ Slide</button>
+  </div>
+
+  <div class="group">
+    <button id="importBtn">Import PDF</button>
+    <input type="file" id="pdfFile" accept="application/pdf,.pdf" style="display:none">
     <button id="pdf">Save as PDF</button>
+    <span id="status"></span>
   </div>
 </header>
 
@@ -88,19 +113,38 @@
 
 <script>
 (() => {
-  // Every slide is drawn at this fixed size, then scaled to fit the screen.
-  const W = 1600, H = 900;
+  // ---------- settings you might want to tweak ----------
+  
+  const PDFJS_SRC    = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+  const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const IMPORT_LONG_SIDE = 1800;   // imported pages are rendered so their longer side is about this many px
+  const JPEG_QUALITY = 0.93;      
+  const MIN_SIDE = 50, MAX_SIDE = 4000;
+
+
+  const PRESETS = [
+    { id: '169',  name: '16:9 (1600 × 900)',          w: 1600, h: 900,  pt: 0.75 },
+    { id: 'fhd',  name: 'Full HD (1920 × 1080)',      w: 1920, h: 1080, pt: 0.75 },
+    { id: '916',  name: '9:16 (900 × 1600)',          w: 900,  h: 1600, pt: 0.75 },
+    { id: '11',   name: '1:1 (1200 × 1200)',          w: 1200, h: 1200, pt: 0.75 },
+    { id: '43',   name: '4:3 (1440 × 1080)',          w: 1440, h: 1080, pt: 0.75 },
+    { id: 'a4p',  name: 'A4 portrait (1240 × 1754)',  w: 1240, h: 1754, pt: 0.48 },
+    { id: 'a4l',  name: 'A4 landscape (1754 × 1240)', w: 1754, h: 1240, pt: 0.48 },
+    { id: 'a5p',  name: 'A5 portrait (874 × 1240)',   w: 874,  h: 1240, pt: 0.48 },
+    { id: 'a5l',  name: 'A5 landscape (1240 × 874)',  w: 1240, h: 874,  pt: 0.48 },
+    { id: 'custom', name: 'Custom size' }
+  ];
 
   const view = document.getElementById('view');
   const vctx = view.getContext('2d');
-  view.width = W; view.height = H;
   const stage = document.getElementById('stage');
   const ring = document.getElementById('ring');
+  const statusEl = document.getElementById('status');
 
-  // each tool remembers its own colour and size
+
   const tools = {
     pen:         { color: '#1a1a1a', size: 3,  min: 1,  max: 14 },
-    brush:       { color: '#1d4ed8', size: 12, min: 4,  max: 45 },
+    brush:       { color: '#1d4ed8', size: 12, min: 4,  max: 70 },
     highlighter: { color: '#ffe14d', size: 28, min: 12, max: 70 },
     eraser:      { size: 30, min: 8, max: 120 }
   };
@@ -110,32 +154,68 @@
     highlighter: ['#ffe14d', '#7cfc8a', '#ff9ecb', '#6fd3ff', '#ffb347']
   };
 
+
+  const brushStyles = [
+    { id: 'ink',    name: 'Ink (thins when fast)', size: 12 },
+    { id: 'marker', name: 'Marker',                size: 18 },
+    { id: 'callig', name: 'Calligraphy',           size: 16 },
+    { id: 'soft',   name: 'Soft / watercolour',    size: 34 },
+    { id: 'spray',  name: 'Spray paint',           size: 44 },
+    { id: 'chalk',  name: 'Chalk',                 size: 24 }
+  ];
+
   let tool = 'pen';
+  let brushStyle = 'ink';
   let slides = [];
   let cur = 0;
 
+  function setStatus(msg) { statusEl.textContent = msg; }
+
   // ---------- slides ----------
-  function makeSlide() {
-    const canvas = document.createElement('canvas');
-    canvas.width = W; canvas.height = H;
-    return { canvas, ctx: canvas.getContext('2d'), undo: [] };
+
+  function makeSlide(w, h, opts) {
+    opts = opts || {};
+    return { w, h, pt: opts.pt || 0.75, bg: opts.bg || null,
+             ink: null, ctx: null, undo: [], dirty: false };
   }
 
-  function render() {
-    vctx.fillStyle = '#fff';
-    vctx.fillRect(0, 0, W, H);
-    vctx.drawImage(slides[cur].canvas, 0, 0);
+  function ensureInk(s) {
+    if (!s.ink) {
+      s.ink = document.createElement('canvas');
+      s.ink.width = s.w; s.ink.height = s.h;
+      s.ctx = s.ink.getContext('2d');
+    }
+    return s.ctx;
+  }
+
+  function isBlank(s) { return !s.bg && !s.dirty; }
+
+ 
+  function drawSlide(ctx, s) {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, s.w, s.h);
+    if (s.bg) ctx.drawImage(s.bg, 0, 0);
+    if (s.ink) ctx.drawImage(s.ink, 0, 0);
+  }
+
+  function render() { drawSlide(vctx, slides[cur]); }
+
+  function sizeView() {
+    const s = slides[cur];
+    if (view.width !== s.w) view.width = s.w;
+    if (view.height !== s.h) view.height = s.h;
   }
 
   function goTo(i) {
     cur = i;
+    sizeView();
     render();
     updateUI();
+    fit();
   }
 
   // ---------- drawing ----------
-  const snap = document.createElement('canvas');   // copy of the slide before the current stroke
-  snap.width = W; snap.height = H;
+  const snap = document.createElement('canvas');  
   const snapCtx = snap.getContext('2d');
 
   let drawing = false;
@@ -144,19 +224,21 @@
   function pos(e) {
     const r = view.getBoundingClientRect();
     return {
-      x: (e.clientX - r.left) * W / r.width,
-      y: (e.clientY - r.top) * H / r.height,
+      x: (e.clientX - r.left) * view.width / r.width,
+      y: (e.clientY - r.top) * view.height / r.height,
       t: performance.now(),
       w: 0
     };
   }
 
   function pushUndo(s) {
-    s.undo.push(s.ctx.getImageData(0, 0, W, H));
-    if (s.undo.length > 12) s.undo.shift();   // keep memory under control
+    s.undo.push(s.ctx.getImageData(0, 0, s.w, s.h));
+    // big slides eat memory, so they get fewer undo steps
+    const limit = Math.max(2, Math.min(15, Math.floor(96e6 / (s.w * s.h * 4))));
+    while (s.undo.length > limit) s.undo.shift();
   }
 
-  // curve through the midpoints of the points so lines don't look jagged
+ 
   function smoothPath(c, p) {
     c.beginPath();
     c.moveTo(p[0].x, p[0].y);
@@ -174,13 +256,44 @@
     c.stroke();
   }
 
-  // The whole stroke is redrawn on top of the saved copy every time.
-  // This stops the highlighter from getting darker where it overlaps itself.
-  function paintStroke() {
+  
+  function isIncremental() {
+    return tool === 'brush' && (brushStyle === 'spray' || brushStyle === 'chalk');
+  }
+
+  function sprinkle(a, b) {
     const c = slides[cur].ctx;
+    const t = tools.brush;
+    const spread = t.size / 2;
+    const spray = brushStyle === 'spray';
+    const gap = spray ? t.size / 6 : t.size / 10;
+    const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / gap));
+    const perStep = Math.max(3, Math.round(spread * (spray ? 0.35 : 1.2)));
+
+    c.save();
+    c.fillStyle = t.color;
+    for (let i = 1; i <= steps; i++) {
+      const cx = a.x + (b.x - a.x) * i / steps;
+      const cy = a.y + (b.y - a.y) * i / steps;
+      for (let k = 0; k < perStep; k++) {
+        const ang = Math.random() * Math.PI * 2;
+       
+        const r = spray ? spread * Math.random() : spread * Math.sqrt(Math.random());
+        const d = spray ? 0.7 + Math.random() * 0.9 : 1 + Math.random() * 1.8;
+        c.globalAlpha = spray ? 0.55 + Math.random() * 0.4 : 0.35 + Math.random() * 0.65;
+        c.fillRect(cx + Math.cos(ang) * r - d / 2, cy + Math.sin(ang) * r - d / 2, d, d);
+      }
+    }
+    c.restore();
+  }
+
+
+  function paintStroke() {
+    const s = slides[cur];
+    const c = s.ctx;
     const t = tools[tool];
     c.save();
-    c.clearRect(0, 0, W, H);
+    c.clearRect(0, 0, s.w, s.h);
     c.drawImage(snap, 0, 0);
     c.lineCap = 'round';
     c.lineJoin = 'round';
@@ -190,18 +303,21 @@
       c.strokeStyle = '#000';
       c.lineWidth = t.size;
       smoothPath(c, pts);
+
     } else if (tool === 'highlighter') {
       c.globalAlpha = 0.35;
       c.strokeStyle = t.color;
       c.lineWidth = t.size;
       c.lineCap = 'square';
       smoothPath(c, pts);
+
     } else if (tool === 'pen') {
       c.strokeStyle = t.color;
       c.lineWidth = t.size;
       smoothPath(c, pts);
-    } else {
-      // brush: gets thinner when you move fast, like a real one
+
+    } else if (brushStyle === 'ink') {
+      
       c.strokeStyle = t.color;
       if (pts.length === 1) {
         c.fillStyle = t.color;
@@ -216,6 +332,48 @@
         c.lineTo(pts[i].x, pts[i].y);
         c.stroke();
       }
+
+    } else if (brushStyle === 'marker') {
+      c.globalAlpha = 0.85;
+      c.strokeStyle = t.color;
+      c.lineWidth = t.size;
+      smoothPath(c, pts);
+
+    } else if (brushStyle === 'callig') {
+      
+      const ang = -Math.PI / 4;
+      const nx = Math.cos(ang) * t.size / 2;
+      const ny = Math.sin(ang) * t.size / 2;
+      c.fillStyle = t.color;
+      c.strokeStyle = t.color;
+      c.lineWidth = 1;                      
+      if (pts.length === 1) {
+        c.lineWidth = 2;
+        c.beginPath();
+        c.moveTo(pts[0].x - nx, pts[0].y - ny);
+        c.lineTo(pts[0].x + nx, pts[0].y + ny);
+        c.stroke();
+      }
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1], b = pts[i];
+        c.beginPath();
+        c.moveTo(a.x - nx, a.y - ny);
+        c.lineTo(a.x + nx, a.y + ny);
+        c.lineTo(b.x + nx, b.y + ny);
+        c.lineTo(b.x - nx, b.y - ny);
+        c.closePath();
+        c.fill();
+        c.stroke();
+      }
+
+    } else if (brushStyle === 'soft') {
+      
+      c.strokeStyle = t.color;
+      [[1, 0.16], [0.7, 0.2], [0.4, 0.3]].forEach(([k, a]) => {
+        c.globalAlpha = a;
+        c.lineWidth = t.size * k;
+        smoothPath(c, pts);
+      });
     }
     c.restore();
     render();
@@ -225,14 +383,22 @@
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     view.setPointerCapture(e.pointerId);
     const s = slides[cur];
+    ensureInk(s);
+    s.dirty = true;
     pushUndo(s);
-    snapCtx.clearRect(0, 0, W, H);
-    snapCtx.drawImage(s.canvas, 0, 0);
+
+    if (!isIncremental()) {
+      if (snap.width !== s.w || snap.height !== s.h) { snap.width = s.w; snap.height = s.h; }
+      snapCtx.clearRect(0, 0, s.w, s.h);
+      snapCtx.drawImage(s.ink, 0, 0);
+    }
+
     drawing = true;
     const p = pos(e);
     p.w = tools.brush.size;
     pts = [p];
-    paintStroke();
+    if (isIncremental()) { sprinkle(p, p); render(); }
+    else paintStroke();
   });
 
   view.addEventListener('pointermove', e => {
@@ -240,17 +406,18 @@
     if (!drawing) return;
     const p = pos(e);
     const prev = pts[pts.length - 1];
-    const dx = p.x - prev.x, dy = p.y - prev.y;
-    const dist = Math.hypot(dx, dy);
+    const dist = Math.hypot(p.x - prev.x, p.y - prev.y);
     if (dist < 1.5) return;
 
-    if (tool === 'brush') {
-      const speed = dist / Math.max(1, p.t - prev.t);          // px per ms
+    if (tool === 'brush' && brushStyle === 'ink') {
+      const speed = dist / Math.max(1, p.t - prev.t);         // px per ms
       const target = tools.brush.size * (1.25 - Math.min(speed, 2.5) * 0.3);
-      p.w = prev.w * 0.75 + target * 0.25;                      // smooth the change
+      p.w = prev.w * 0.75 + target * 0.25;                    
     }
     pts.push(p);
-    paintStroke();
+
+    if (isIncremental()) { sprinkle(prev, p); render(); }
+    else paintStroke();
   });
 
   function endStroke() { drawing = false; }
@@ -260,7 +427,7 @@
 
   // little circle that shows the size of the tool
   function moveRing(e) {
-    const d = tools[tool].size * (view.clientWidth / W);
+    const d = tools[tool].size * (view.clientWidth / view.width);
     ring.style.display = 'block';
     ring.style.width = ring.style.height = Math.max(d, 4) + 'px';
     ring.style.left = e.clientX + 'px';
@@ -272,7 +439,20 @@
   const swatchBox = document.getElementById('swatches');
   const custom = document.getElementById('custom');
   const colorGroup = document.getElementById('colorGroup');
+  const brushGroup = document.getElementById('brushGroup');
+  const brushSel = document.getElementById('brushStyle');
   const size = document.getElementById('size');
+
+  brushStyles.forEach(b => {
+    const o = document.createElement('option');
+    o.value = b.id; o.textContent = b.name;
+    brushSel.appendChild(o);
+  });
+  brushSel.onchange = () => {
+    brushStyle = brushSel.value;
+    tools.brush.size = brushStyles.find(b => b.id === brushStyle).size;
+    updateUI();
+  };
 
   function setColor(c) {
     tools[tool].color = c;
@@ -283,6 +463,8 @@
     toolBtns.forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
 
     const t = tools[tool];
+    brushGroup.style.display = tool === 'brush' ? 'flex' : 'none';
+    brushSel.value = brushStyle;
     colorGroup.style.display = tool === 'eraser' ? 'none' : 'flex';
     swatchBox.innerHTML = '';
     if (tool !== 'eraser') {
@@ -299,7 +481,9 @@
 
     size.min = t.min; size.max = t.max; size.value = t.size;
 
+    const s = slides[cur];
     document.getElementById('counter').textContent = (cur + 1) + ' / ' + slides.length;
+    document.getElementById('dims').textContent = s.w + ' × ' + s.h + ' px';
     document.getElementById('prev').disabled = cur === 0;
     document.getElementById('next').disabled = cur === slides.length - 1;
   }
@@ -317,18 +501,48 @@
     render();
   }
 
-  document.getElementById('prev').onclick = () => { if (cur > 0) goTo(cur - 1); };
-  document.getElementById('next').onclick = () => { if (cur < slides.length - 1) goTo(cur + 1); };
+  // ---------- slide size controls ----------
+  const presetSel = document.getElementById('preset');
+  const cw = document.getElementById('cw');
+  const ch = document.getElementById('ch');
+
+  PRESETS.forEach(p => {
+    const o = document.createElement('option');
+    o.value = p.id; o.textContent = p.name;
+    presetSel.appendChild(o);
+  });
+  function fillFromPreset() {
+    const p = PRESETS.find(x => x.id === presetSel.value);
+    if (p && p.w) { cw.value = p.w; ch.value = p.h; }
+  }
+  presetSel.onchange = fillFromPreset;
+  cw.oninput = ch.oninput = () => { presetSel.value = 'custom'; };
+  presetSel.value = '169';
+  fillFromPreset();
 
   document.getElementById('add').onclick = () => {
-    slides.splice(cur + 1, 0, makeSlide());
+    const w = Math.round(+cw.value), h = Math.round(+ch.value);
+    if (!(w >= MIN_SIDE && h >= MIN_SIDE)) {
+      alert('Width and height must be at least ' + MIN_SIDE + ' px.');
+      return;
+    }
+    if (w > MAX_SIDE || h > MAX_SIDE) {
+      alert('Each side can be at most ' + MAX_SIDE + ' px.');
+      return;
+    }
+    const p = PRESETS.find(x => x.w === w && x.h === h && x.id === presetSel.value);
+    slides.splice(cur + 1, 0, makeSlide(w, h, { pt: p ? p.pt : 0.75 }));
     goTo(cur + 1);
   };
 
+  document.getElementById('prev').onclick = () => { if (cur > 0) goTo(cur - 1); };
+  document.getElementById('next').onclick = () => { if (cur < slides.length - 1) goTo(cur + 1); };
+
   document.getElementById('del').onclick = () => {
     if (slides.length === 1) {
-      if (confirm('This is the only slide. Clear it instead?')) {
-        slides[0] = makeSlide();
+      if (confirm('This is the only slide. Replace it with a blank one?')) {
+        const s = slides[0];
+        slides[0] = makeSlide(s.w, s.h, { pt: s.pt });
         goTo(0);
       }
       return;
@@ -339,7 +553,8 @@
   };
 
   document.addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT') return;
+    const tag = e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
     if (e.key === 'ArrowLeft' && cur > 0) goTo(cur - 1);
     if (e.key === 'ArrowRight' && cur < slides.length - 1) goTo(cur + 1);
@@ -347,10 +562,89 @@
     if (map[e.key]) { tool = map[e.key]; updateUI(); }
   });
 
-  // ---------- PDF (hand-written, no library) ----------
-  // Each slide becomes a JPEG, and each JPEG becomes one landscape page.
-  function buildPDF(jpegs, w, h) {
-    const PW = 960, PH = 540;                       // page size in points (16:9)
+  // ---------- import a PDF ----------
+  let pdfjsPromise = null;
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (!pdfjsPromise) {
+      pdfjsPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = PDFJS_SRC;
+        s.onload = () => {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+          resolve(window.pdfjsLib);
+        };
+        s.onerror = () => {
+          pdfjsPromise = null;
+          reject(new Error('Could not load pdf.js. Are you offline?'));
+        };
+        document.head.appendChild(s);
+      });
+    }
+    return pdfjsPromise;
+  }
+
+  const pdfFile = document.getElementById('pdfFile');
+  document.getElementById('importBtn').onclick = () => pdfFile.click();
+
+  pdfFile.onchange = async () => {
+    const file = pdfFile.files[0];
+    pdfFile.value = '';                     
+    if (!file) return;
+
+    setStatus('Loading PDF…');
+    try {
+      const lib = await loadPdfJs();
+      const data = await file.arrayBuffer();
+      const doc = await lib.getDocument({ data }).promise;
+
+      if (doc.numPages > 40 &&
+          !confirm('This PDF has ' + doc.numPages + ' pages. Big PDFs use a lot of memory. Import anyway?')) {
+        doc.destroy();
+        setStatus('');
+        return;
+      }
+
+      const made = [];
+      for (let n = 1; n <= doc.numPages; n++) {
+        setStatus('Importing page ' + n + ' / ' + doc.numPages + '…');
+        const page = await doc.getPage(n);
+        const base = page.getViewport({ scale: 1 });
+        const scale = Math.min(4, IMPORT_LONG_SIDE / Math.max(base.width, base.height));
+        const vp = page.getViewport({ scale });
+
+        const c = document.createElement('canvas');
+        c.width = Math.round(vp.width);
+        c.height = Math.round(vp.height);
+        const cx = c.getContext('2d');
+        cx.fillStyle = '#fff';
+        cx.fillRect(0, 0, c.width, c.height);
+        await page.render({ canvasContext: cx, viewport: vp }).promise;
+
+        
+        made.push(makeSlide(c.width, c.height, { bg: c, pt: 1 / scale }));
+        page.cleanup();
+      }
+
+      if (slides.length === 1 && isBlank(slides[0])) {
+        slides.splice(0, 1, ...made);          
+        goTo(0);
+      } else {
+        slides.splice(cur + 1, 0, ...made);
+        goTo(cur + 1);
+      }
+      setStatus('Imported ' + made.length + ' page' + (made.length === 1 ? '' : 's'));
+      setTimeout(() => setStatus(''), 3000);
+    } catch (err) {
+      console.error(err);
+      setStatus('');
+      alert('Could not import that PDF.\n' + err.message);
+    }
+  };
+
+  // ---------- save as PDF  ----------
+
+  function buildPDF(pages) {
     const enc = new TextEncoder();
     const chunks = [];
     const offsets = [];
@@ -361,18 +655,19 @@
       len += b.length;
     };
 
-    const n = jpegs.length;
+    const n = pages.length;
     push('%PDF-1.4\n');
 
     offsets[1] = len;
     push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
 
-    const kids = jpegs.map((_, i) => (3 + 3 * i) + ' 0 R').join(' ');
+    const kids = pages.map((_, i) => (3 + 3 * i) + ' 0 R').join(' ');
     offsets[2] = len;
     push('2 0 obj\n<< /Type /Pages /Kids [' + kids + '] /Count ' + n + ' >>\nendobj\n');
 
-    jpegs.forEach((jpg, i) => {
+    pages.forEach((pg, i) => {
       const page = 3 + 3 * i, content = page + 1, img = page + 2;
+      const PW = pg.pw.toFixed(2), PH = pg.ph.toFixed(2);
 
       offsets[page] = len;
       push(page + ' 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + PW + ' ' + PH + '] ' +
@@ -383,13 +678,13 @@
       push(content + ' 0 obj\n<< /Length ' + draw.length + ' >>\nstream\n' + draw + '\nendstream\nendobj\n');
 
       offsets[img] = len;
-      push(img + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + w + ' /Height ' + h +
-           ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpg.length + ' >>\nstream\n');
-      push(jpg);
+      push(img + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + pg.w + ' /Height ' + pg.h +
+           ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + pg.jpg.length + ' >>\nstream\n');
+      push(pg.jpg);
       push('\nendstream\nendobj\n');
     });
 
-    const total = 3 * n + 3;                         // objects 0..(3n+2)
+    const total = 3 * n + 3;                  
     const xrefPos = len;
     let xref = 'xref\n0 ' + total + '\n0000000000 65535 f \n';
     for (let i = 1; i < total; i++) {
@@ -401,24 +696,26 @@
     return new Blob(chunks, { type: 'application/pdf' });
   }
 
-  document.getElementById('pdf').onclick = () => {
+  document.getElementById('pdf').onclick = async () => {
     const tmp = document.createElement('canvas');
-    tmp.width = W; tmp.height = H;
     const t = tmp.getContext('2d');
-    const jpegs = [];
+    const pages = [];
 
-    for (const s of slides) {
-      t.fillStyle = '#fff';                          // JPEG has no transparency
-      t.fillRect(0, 0, W, H);
-      t.drawImage(s.canvas, 0, 0);
-      const b64 = tmp.toDataURL('image/jpeg', 0.92).split(',')[1];
+    for (let i = 0; i < slides.length; i++) {
+      setStatus('Building page ' + (i + 1) + ' / ' + slides.length + '…');
+      await new Promise(r => setTimeout(r));   
+
+      const s = slides[i];
+      tmp.width = s.w; tmp.height = s.h;
+      drawSlide(t, s);                         
+      const b64 = tmp.toDataURL('image/jpeg', JPEG_QUALITY).split(',')[1];
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      jpegs.push(bytes);
+      for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+      pages.push({ jpg: bytes, w: s.w, h: s.h, pw: s.w * s.pt, ph: s.h * s.pt });
     }
 
-    const blob = buildPDF(jpegs, W, H);
+    const blob = buildPDF(pages);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -427,23 +724,25 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
+    setStatus('');
   };
 
   // ---------- fit the canvas to the window ----------
   function fit() {
-    const availW = stage.clientWidth - 28;
-    const availH = stage.clientHeight - 28;
-    const w = Math.max(200, Math.min(availW, availH * W / H));
-    view.style.width = w + 'px';
-    view.style.height = (w * H / W) + 'px';
+    const s = slides[cur];
+    if (!s) return;
+    const availW = Math.max(100, stage.clientWidth - 28);
+    const availH = Math.max(100, stage.clientHeight - 28);
+    const k = Math.min(availW / s.w, availH / s.h);
+    view.style.width = Math.round(s.w * k) + 'px';
+    view.style.height = Math.round(s.h * k) + 'px';
   }
   window.addEventListener('resize', fit);
+  if (window.ResizeObserver) new ResizeObserver(fit).observe(stage);   
 
   // ---------- start ----------
-  slides.push(makeSlide());
-  fit();
-  render();
-  updateUI();
+  slides.push(makeSlide(1600, 900));
+  goTo(0);
 })();
 </script>
 </body>
