@@ -113,7 +113,7 @@
 
 <script>
 (() => {
-  // ---------- settings you might want to tweak ----------
+  // ---------- settings (variable) ----------
   
   const PDFJS_SRC    = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
   const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -233,7 +233,7 @@
 
   function pushUndo(s) {
     s.undo.push(s.ctx.getImageData(0, 0, s.w, s.h));
-    // big slides eat memory, so they get fewer undo steps
+    // big slides eat memory so they get fewer undo steps
     const limit = Math.max(2, Math.min(15, Math.floor(96e6 / (s.w * s.h * 4))));
     while (s.undo.length > limit) s.undo.shift();
   }
