@@ -113,11 +113,11 @@
 
 <script>
 (() => {
-  // ---------- settings (variable) ----------
+  // ---------- settings  ----------
   
   const PDFJS_SRC    = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
   const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  const IMPORT_LONG_SIDE = 1800;   // imported pages are rendered so their longer side is about this many px
+  const IMPORT_LONG_SIDE = 1800;   
   const JPEG_QUALITY = 0.93;      
   const MIN_SIDE = 50, MAX_SIDE = 4000;
 
@@ -233,7 +233,7 @@
 
   function pushUndo(s) {
     s.undo.push(s.ctx.getImageData(0, 0, s.w, s.h));
-    // big slides eat memory so they get fewer undo steps
+    
     const limit = Math.max(2, Math.min(15, Math.floor(96e6 / (s.w * s.h * 4))));
     while (s.undo.length > limit) s.undo.shift();
   }
@@ -425,7 +425,7 @@
   view.addEventListener('pointercancel', endStroke);
   view.addEventListener('pointerleave', () => { ring.style.display = 'none'; });
 
-  // little circle that shows the size of the tool
+  
   function moveRing(e) {
     const d = tools[tool].size * (view.clientWidth / view.width);
     ring.style.display = 'block';
